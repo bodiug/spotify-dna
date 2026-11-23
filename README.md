@@ -2,6 +2,8 @@
 
 Create a Spotify playlist with random tracks from the artists you follow. By default, the script picks one track per artist using Spotify search, with less popular tracks weighted higher.
 
+Tracks shorter than one minute are skipped in both modes. The script looks for another track from the same artist, trying further search results or another release when needed. If no suitable track is found, that artist is skipped.
+
 It creates a playlist named **Spotify DNA**, or replaces its contents if you already own a playlist with that name. New playlists are private unless you use `--public`.
 
 ## Setup

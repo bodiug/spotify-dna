@@ -44,6 +44,7 @@ REQUIRED_ENV_VARS = (
     "SPOTIPY_REDIRECT_URI",
 )
 DEFAULT_STATUS_FORCELIST = "500,502,503,504"
+MIN_TRACK_DURATION_MS = 60_000
 api_request_counts = Counter()
 api_request_counts_lock = threading.Lock()
 
@@ -370,20 +371,29 @@ def search_artist_tracks(spotify, artist, count=1, market="US", limit=10):
     over the artist's most popular hits.
     """
     artist_name = artist.get("name", "")
-    result = spotify_call(
-        "GET /v1/search",
-        spotify.search,
-        q=f'artist:"{artist_name}"',
-        type="track",
-        market=market,
-        limit=limit,
-        context=artist_name,
-    )
-    tracks = [
-        track
-        for track in result.get("tracks", {}).get("items", [])
-        if any(track_artist.get("id") == artist["id"] for track_artist in track.get("artists", []))
-    ]
+    tracks = []
+    offset = 0
+    while True:
+        result = spotify_call(
+            "GET /v1/search",
+            spotify.search,
+            q=f'artist:"{artist_name}"',
+            type="track",
+            market=market,
+            limit=limit,
+            offset=offset,
+            context=artist_name,
+        )
+        page = result.get("tracks", {})
+        items = page.get("items", [])
+        tracks.extend(
+            track for track in items
+            if (track.get("duration_ms") or 0) >= MIN_TRACK_DURATION_MS
+            and any(a.get("id") == artist["id"] for a in track.get("artists", []))
+        )
+        if len(tracks) >= count or not items or not page.get("next"):
+            break
+        offset += limit
     weights = [max(1, 101 - track.get("popularity", 50)) for track in tracks]
     return weighted_sample_without_replacement(tracks, weights, count)
 
@@ -442,7 +452,8 @@ def choose_random_artist_tracks(
         album_cache_stats,
     )
 
-    for _ in range(album_attempts):
+    attempts = 0
+    while attempts < album_attempts:
         album = pick_random_artist_album(albums, tried_album_ids=tried_album_ids)
         if not album:
             break
@@ -454,6 +465,16 @@ def choose_random_artist_tracks(
             market=market,
             album_name=album.get("name"),
         )
+        eligible_tracks = [
+            track for track in tracks
+            if (track.get("duration_ms") or 0) >= MIN_TRACK_DURATION_MS
+        ]
+        # A release containing only short tracks must not use up the attempt
+        # budget: try another unvisited release for the same artist instead.
+        if tracks and not eligible_tracks:
+            continue
+        attempts += 1
+        tracks = eligible_tracks
         random.shuffle(tracks)
 
         for track in tracks:
