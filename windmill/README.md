@@ -18,9 +18,12 @@ The track selection code (search, albums, short-track skipping, weighting, playl
 | Credentials | `SPOTIPY_*` environment variables | Secret variables in `f/spotify_dna` |
 | Album cache | `~/.spotify-dna-album-cache.json` | Windmill resource `f/spotify_dna/album_cache` (same format) |
 | Options | `argparse` flags | Parameters of `main()`, shown as a form in Windmill |
-| Errors | Log message and `sys.exit(1)` | Exception, so the job is marked as failed and error handlers run |
+| Rate limits (HTTP 429) | Stops immediately | Retries up to 3 times (Retry-After, or 30s, 60s, 120s; at most 10 minutes of waiting per run), then fails |
+| Errors | Log message and `sys.exit(1)` | Exception with a short message without CLI flags, so the job is marked as failed and error handlers run |
 | Output | Log lines | Log lines plus a JSON result: status, playlist URL, tracks added, API request counts |
 | Scheduling | cron, usually with `--min-playlist-age-hours` | Windmill schedule; the age check is optional |
+
+The retry on rate limits exists because Spotify sometimes answers the first request from Windmill Cloud's shared egress IPs with a 429, while a request a little later works. Development Mode quota errors and a Retry-After longer than 5 minutes are not retried. The retry wraps `spotify_call`, so the copied helpers stay unchanged.
 
 Options that only tune Spotipy retries (`--retries`, `--status-retries`, `--backoff-factor`, `--status-forcelist`) and the cache file paths are not exposed; the defaults of the local script are used. `--quiet` is not needed, and `--verbose` becomes the `verbose` parameter.
 

@@ -664,10 +664,91 @@ class SpotifyDnaError(RuntimeError):
     """Raised instead of sys.exit so Windmill marks the job as failed."""
 
 
+# Spotify sometimes answers with a 429 on the very first request from Windmill
+# Cloud's shared egress IPs and works again shortly after. Retry rate-limited
+# calls a few times instead of failing the scheduled run straight away.
+RATE_LIMIT_WAITS_SECONDS = (30, 60, 120)
+MAX_RETRY_AFTER_SECONDS = 300
+RATE_LIMIT_WAIT_BUDGET_SECONDS = 600
+rate_limit_wait_lock = threading.Lock()
+rate_limit_waited_seconds = 0
+
+_spotify_call_without_retry = spotify_call
+
+
+def retry_after_seconds(headers):
+    try:
+        return int((headers or {}).get("Retry-After"))
+    except (TypeError, ValueError):
+        return None
+
+
+def reserve_rate_limit_wait(seconds):
+    """Claims wait time from the per-run budget; False when it is used up."""
+    global rate_limit_waited_seconds
+    with rate_limit_wait_lock:
+        if rate_limit_waited_seconds + seconds > RATE_LIMIT_WAIT_BUDGET_SECONDS:
+            return False
+        rate_limit_waited_seconds += seconds
+        return True
+
+
+def spotify_call(endpoint, func, *args, context=None, **kwargs):
+    """
+    Wraps the shared spotify_call with retries on Spotify 429 responses.
+
+    Uses Retry-After when Spotify sends it, otherwise 30s, 60s and 120s.
+    Development Mode quota errors and long Retry-After values are not retried.
+    The helpers above look up spotify_call at call time, so they use this one.
+    """
+    attempts = len(RATE_LIMIT_WAITS_SECONDS)
+    waited = 0
+    for attempt in range(attempts + 1):
+        try:
+            return _spotify_call_without_retry(endpoint, func, *args, context=context, **kwargs)
+        except SpotifyException as e:
+            e.spotify_dna_retries = attempt
+            e.spotify_dna_waited_seconds = waited
+            if (
+                attempt == attempts
+                or not is_spotify_rate_limit_error(e)
+                or is_spotify_quota_error(e)
+            ):
+                raise
+            wait = retry_after_seconds(e.headers) or RATE_LIMIT_WAITS_SECONDS[attempt]
+            if wait > MAX_RETRY_AFTER_SECONDS or not reserve_rate_limit_wait(wait):
+                raise
+            waited += wait
+            logger.warning(
+                f"Spotify rate limit on {endpoint}; retry {attempt + 1}/{attempts} in {wait}s"
+            )
+            time.sleep(wait)
+
+
 def spotify_error_message(error):
+    """
+    Formats a Spotify error for the Windmill job result and error handlers.
+
+    The local script's messages mention CLI flags; these do not.
+    """
+    endpoint = getattr(error, "spotify_dna_endpoint", None) or "Spotify API"
+    retry_after = format_retry_after(error.headers)
+    retry_hint = f" Spotify asks to wait {retry_after}." if retry_after else ""
+
+    if is_spotify_quota_error(error):
+        return f"Spotify Development Mode quota exceeded ({endpoint}).{retry_hint}"
+
     if is_spotify_rate_limit_error(error):
-        return format_rate_limit_error(error).strip()
-    return format_spotify_api_error(error)
+        retries = getattr(error, "spotify_dna_retries", 0)
+        waited = getattr(error, "spotify_dna_waited_seconds", 0)
+        tried = f", also after {retries} retries ({waited}s waited)" if retries else ""
+        return f"Spotify rate limit (HTTP 429) on {endpoint}{tried}.{retry_hint} The next run will try again."
+
+    reason = f" ({error.reason})" if error.reason else ""
+    # Spotipy formats msg as "<url>:\n <message>"; keep only the message.
+    lines = [line.strip() for line in (error.msg or "").splitlines() if line.strip()]
+    message = lines[-1] if lines else ""
+    return f"Spotify error HTTP {error.http_status} on {endpoint}{reason}: {message}".rstrip(": ")
 
 
 def build_spotify_client(requests_timeout):
@@ -748,8 +829,11 @@ async def run(
     requests_timeout,
     public,
 ):
+    global rate_limit_waited_seconds
     with api_request_counts_lock:
         api_request_counts.clear()
+    with rate_limit_wait_lock:
+        rate_limit_waited_seconds = 0
 
     logger.info("Authenticating with Spotify...")
     spotify, cache_handler, original_refresh_token = build_spotify_client(requests_timeout)
