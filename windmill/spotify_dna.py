@@ -29,7 +29,7 @@ from typing import Literal, Optional
 import spotipy  # pin: spotipy==2.26.0
 from spotipy.cache_handler import MemoryCacheHandler
 from spotipy.exceptions import SpotifyException
-from spotipy.oauth2 import SpotifyOAuth
+from spotipy.oauth2 import SpotifyOAuth, SpotifyOauthError
 import wmill
 
 
@@ -751,31 +751,59 @@ def spotify_error_message(error):
     return f"Spotify error HTTP {error.http_status} on {endpoint}{reason}: {message}".rstrip(": ")
 
 
+class RefreshTokenSaveError(SpotifyDnaError):
+    """Spotify issued a new refresh token, but it could not be saved."""
+
+
+class WindmillTokenCache(MemoryCacheHandler):
+    """
+    Keeps Spotipy's token in memory and saves a rotated refresh token to
+    Windmill as soon as Spotify issues it, even if the next request fails.
+    """
+
+    def __init__(self, refresh_token):
+        super().__init__(token_info={
+            "access_token": "",
+            "token_type": "Bearer",
+            "expires_in": 0,
+            "expires_at": 0,
+            "refresh_token": refresh_token,
+            "scope": SCOPES,
+        })
+        self.saved_refresh_token = refresh_token
+
+    def save_token_to_cache(self, token_info):
+        super().save_token_to_cache(token_info)
+        new_refresh_token = (token_info or {}).get("refresh_token")
+        if not new_refresh_token or new_refresh_token == self.saved_refresh_token:
+            return
+        try:
+            wmill.set_variable(REFRESH_TOKEN_VARIABLE, new_refresh_token, is_secret=True)
+        except Exception as e:
+            raise RefreshTokenSaveError(
+                f"Spotify issued a new refresh token, but saving it to {REFRESH_TOKEN_VARIABLE} "
+                f"failed ({e}). The stored token may no longer work: log in again."
+            ) from e
+        self.saved_refresh_token = new_refresh_token
+        logger.info("Spotify issued a new refresh token; saved it to Windmill.")
+
+
 def build_spotify_client(requests_timeout):
     """
     Builds a Spotipy client from the refresh token stored in Windmill.
 
-    Spotipy refreshes the access token on the first call. When Spotify
-    returns a new refresh token, it is written back to the Windmill variable.
+    Spotipy refreshes the access token on the first call; WindmillTokenCache
+    saves a rotated refresh token right away.
     """
-    refresh_token = wmill.get_variable(REFRESH_TOKEN_VARIABLE)
-    cache_handler = MemoryCacheHandler(token_info={
-        "access_token": "",
-        "token_type": "Bearer",
-        "expires_in": 0,
-        "expires_at": 0,
-        "refresh_token": refresh_token,
-        "scope": SCOPES,
-    })
     auth_manager = SpotifyOAuth(
         client_id=wmill.get_variable(CLIENT_ID_VARIABLE),
         client_secret=wmill.get_variable(CLIENT_SECRET_VARIABLE),
         redirect_uri=UNUSED_REDIRECT_URI,
         scope=SCOPES,
-        cache_handler=cache_handler,
+        cache_handler=WindmillTokenCache(wmill.get_variable(REFRESH_TOKEN_VARIABLE)),
         open_browser=False,
     )
-    spotify = spotipy.Spotify(
+    return spotipy.Spotify(
         auth_manager=auth_manager,
         requests_timeout=requests_timeout,
         retries=0,
@@ -783,15 +811,27 @@ def build_spotify_client(requests_timeout):
         backoff_factor=0.3,
         status_forcelist=parse_status_forcelist(DEFAULT_STATUS_FORCELIST),
     )
-    return spotify, cache_handler, refresh_token
 
 
-def persist_rotated_refresh_token(cache_handler, original_refresh_token):
-    token_info = cache_handler.get_cached_token() or {}
-    new_refresh_token = token_info.get("refresh_token")
-    if new_refresh_token and new_refresh_token != original_refresh_token:
-        wmill.set_variable(REFRESH_TOKEN_VARIABLE, new_refresh_token, is_secret=True)
-        logger.info("Spotify issued a new refresh token; saved it to Windmill.")
+RELOGIN_HINT = (
+    "Log in again: run spotify_dna.py locally and copy refresh_token from "
+    f"~/.spotify-dna-cache to {REFRESH_TOKEN_VARIABLE}."
+)
+
+
+def oauth_error_message(error):
+    """Explains token refresh failures from Spotify's accounts service."""
+    code = getattr(error, "error", None)
+    description = getattr(error, "error_description", None)
+    detail = f" ({description})" if description else ""
+    if code == "invalid_grant":
+        return f"Spotify login expired or was revoked{detail}. {RELOGIN_HINT}"
+    if code == "invalid_client":
+        return (
+            f"Spotify rejected the app credentials{detail}. Check "
+            f"{CLIENT_ID_VARIABLE} and {CLIENT_SECRET_VARIABLE}."
+        )
+    return f"Spotify login failed: {code or error}{detail}. {RELOGIN_HINT}"
 
 
 def load_album_cache_state():
@@ -836,22 +876,17 @@ async def run(
         rate_limit_waited_seconds = 0
 
     logger.info("Authenticating with Spotify...")
-    spotify, cache_handler, original_refresh_token = build_spotify_client(requests_timeout)
+    spotify = build_spotify_client(requests_timeout)
     try:
         user = await asyncio.to_thread(spotify_call, "GET /v1/me", spotify.current_user)
+    except SpotifyDnaError:
+        raise
+    except SpotifyOauthError as e:
+        raise SpotifyDnaError(oauth_error_message(e)) from e
     except SpotifyException as e:
-        if is_spotify_rate_limit_error(e):
-            raise SpotifyDnaError(spotify_error_message(e)) from e
-        raise SpotifyDnaError(
-            "Spotify authentication failed. Check the client ID, client secret "
-            f"and refresh token variables in {VARIABLE_FOLDER}."
-        ) from e
+        raise SpotifyDnaError(spotify_error_message(e)) from e
     except Exception as e:
-        raise SpotifyDnaError(
-            "Spotify authentication failed. Check the client ID, client secret "
-            f"and refresh token variables in {VARIABLE_FOLDER}. ({e})"
-        ) from e
-    persist_rotated_refresh_token(cache_handler, original_refresh_token)
+        raise SpotifyDnaError(f"Spotify login failed: {e}") from e
 
     user_id = user["id"]
     logger.info(f"Authenticated as: {user.get('display_name') or user_id}")

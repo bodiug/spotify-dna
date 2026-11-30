@@ -14,7 +14,8 @@ The track selection code (search, albums, short-track skipping, weighting, playl
 | | Local script | Windmill script |
 | --- | --- | --- |
 | Login | Browser OAuth on first run, token in `~/.spotify-dna-cache` | Refresh token in a secret Windmill variable; no browser needed |
-| Token rotation | Spotipy updates the cache file | A new refresh token from Spotify is written back to the variable |
+| Token rotation | Spotipy updates the cache file | A new refresh token is saved to the variable as soon as Spotify issues it, even if the next request fails |
+| Expired login | Browser login on the next run | The job fails with "Spotify login expired or was revoked" and how to log in again |
 | Credentials | `SPOTIPY_*` environment variables | Secret variables in `f/spotify_dna` |
 | Album cache | `~/.spotify-dna-album-cache.json` | Windmill resource `f/spotify_dna/album_cache` (same format) |
 | Options | `argparse` flags | Parameters of `main()`, shown as a form in Windmill |
@@ -42,6 +43,10 @@ Options that only tune Spotipy retries (`--retries`, `--status-retries`, `--back
 The album cache keys include the market, so keep `market` the same as locally if you upload an existing cache.
 
 If you also keep the local cron job, both will replace the same playlist. Disable one of them.
+
+## When the Spotify login expires
+
+Spotify revokes a refresh token when you change your password, remove the app's access, or after long inactivity. The run then fails with `Spotify login expired or was revoked`. To fix it, run `../spotify_dna.py` locally (it opens the browser login) and copy the new `refresh_token` from `~/.spotify-dna-cache` to `f/spotify_dna/refresh_token`. If Spotify issued a new refresh token but saving it to Windmill failed, the run says so; log in again in that case too.
 
 ## Error notifications via Signal
 
