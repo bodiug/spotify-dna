@@ -44,7 +44,7 @@ REQUIRED_ENV_VARS = (
     "SPOTIPY_REDIRECT_URI",
 )
 DEFAULT_STATUS_FORCELIST = "500,502,503,504"
-MIN_TRACK_DURATION_MS = 60_000
+MIN_TRACK_DURATION_MS = 120_000
 api_request_counts = Counter()
 api_request_counts_lock = threading.Lock()
 
