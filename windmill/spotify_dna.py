@@ -49,6 +49,7 @@ REQUIRED_ENV_VARS = (
 )
 DEFAULT_STATUS_FORCELIST = "500,502,503,504"
 MIN_TRACK_DURATION_MS = 120_000
+MAX_TRACK_DURATION_MS = 600_000
 api_request_counts = Counter()
 api_request_counts_lock = threading.Lock()
 
@@ -346,6 +347,14 @@ def fetch_album_tracks(spotify, album_id, artist_id, market="NL", limit=50, albu
     return tracks
 
 
+def has_suitable_duration(track):
+    """
+    Tells whether a track is neither too short nor too long for the playlist.
+    """
+    duration_ms = track.get("duration_ms") or 0
+    return MIN_TRACK_DURATION_MS <= duration_ms <= MAX_TRACK_DURATION_MS
+
+
 def weighted_sample_without_replacement(items, weights, count):
     """
     Picks `count` items at random without replacement, weighted by `weights`.
@@ -392,7 +401,7 @@ def search_artist_tracks(spotify, artist, count=1, market="US", limit=10):
         items = page.get("items", [])
         tracks.extend(
             track for track in items
-            if (track.get("duration_ms") or 0) >= MIN_TRACK_DURATION_MS
+            if has_suitable_duration(track)
             and any(a.get("id") == artist["id"] for a in track.get("artists", []))
         )
         if len(tracks) >= count or not items or not page.get("next"):
@@ -471,9 +480,9 @@ def choose_random_artist_tracks(
         )
         eligible_tracks = [
             track for track in tracks
-            if (track.get("duration_ms") or 0) >= MIN_TRACK_DURATION_MS
+            if has_suitable_duration(track)
         ]
-        # A release containing only short tracks must not use up the attempt
+        # A release containing only too short or too long tracks must not use up the attempt
         # budget: try another unvisited release for the same artist instead.
         if tracks and not eligible_tracks:
             continue
